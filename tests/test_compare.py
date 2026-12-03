@@ -144,7 +144,9 @@ def test_newly_missed_announces_each_lost_beacon_once(client):
     seen: set[int] = set()
     with db.session() as c:
         assert devicelog.newly_missed(c, seen, now=T + 60) == []  # nothing settled yet
-        got = devicelog.newly_missed(c, seen, now=T + 300)
+        # The live red X waits MISSED_LIVE_SETTLE_S (30 s), not the 2-minute SETTLE_S.
+        assert devicelog.newly_missed(c, seen, now=T + 89) == []
+        got = devicelog.newly_missed(c, seen, now=T + 90)
         assert [(m["mobile"], m["ts"]) for m in got] == [("K7ABC-9", T + 60)]
         assert round(got[0]["lat"], 2) == 43.61
         assert devicelog.newly_missed(c, seen, now=T + 400) == []  # announced once
