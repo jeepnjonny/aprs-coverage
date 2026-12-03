@@ -129,3 +129,12 @@ def test_infra_wins_over_mobile_wildcard():
     assert evaluate(telem, 1_000_000, reg, {}).kind == "ignore"
     # An unregistered SSID under the wildcard is still a mobile.
     assert evaluate(f"K7SWI-7>APRS,qAR,KG7KMV-10:{POS}", 1_000_000, reg, {}).kind == "accept"
+
+
+def test_direct_to_igate_with_same_base_call():
+    # An unused WIDE1-1 is no hop, and an igate sharing the tracker's base
+    # call (KG7KMV-13 gating KG7KMV-15) still counts as the station that heard it.
+    reg = Registry(mobile_patterns=["KG7KMV-15"], infra={"KG7KMV-13"})
+    o = evaluate(f"KG7KMV-15>APLRT1,WIDE1-1,qAR,KG7KMV-13:{POS}", 1_000_000, reg, {})
+    assert o.kind == "accept"
+    assert o.record["heard_by"] == "KG7KMV-13" and o.record["hops"] == 0
