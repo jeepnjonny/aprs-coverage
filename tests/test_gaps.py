@@ -68,3 +68,15 @@ def test_shutdown_ends_live_streams():
         ing.close_subscribers()
         assert ing.closing and await q1.get() is None
     asyncio.run(go())
+
+
+def test_missed_beacon_is_a_named_event_on_every_live_stream():
+    # The ingester hands one dict to every open stream. Formatting it for the
+    # first must not strip the 'missed' flag, or later streams draw a missed
+    # beacon as a received packet "via untraced hop".
+    from app.routes.public import sse_message
+    ev = {"mobile": "KG7KMV-15", "ts": 1, "lat": 43.59, "lon": -116.26, "missed": True}
+    for _ in range(3):
+        assert sse_message(ev) == ('event: missed\ndata: {"mobile": "KG7KMV-15", "ts": 1, '
+                                   '"lat": 43.59, "lon": -116.26}\n\n')
+    assert sse_message({"mobile": "K7ABC-9", "heard_by": "KG7KMV-13"}).startswith("data: ")

@@ -76,7 +76,8 @@ async def _rematch_loop():
 
 async def _missed_loop():
     """Announce on the live feed each logged beacon that APRS-IS never heard,
-    once it has had its chance (devicelog.SETTLE_S), for the map's red X."""
+    once it has had its chance (devicelog.MISSED_LIVE_SETTLE_S), for the map's
+    red X. Checks often so the X shows soon after that."""
     seen: set[int] = set()
 
     def run():
@@ -84,7 +85,7 @@ async def _missed_loop():
             return devicelog.newly_missed(c, seen)
     first = True
     while True:
-        await asyncio.sleep(30)
+        await asyncio.sleep(5)
         try:
             missed = await asyncio.to_thread(run)
         except Exception:

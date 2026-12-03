@@ -475,18 +475,23 @@ def explain_unheard(c, device: str, ts: int, info: str, now: int | None = None) 
 
 
 # Live "missed beacon" flashes: a logged position transmission that has had its
-# chance to be heard (SETTLE_S) and wasn't. Only ones sent this recently are
-# announced; older uploads are history, not live.
+# chance to be heard and wasn't. Only ones sent this recently are announced;
+# older uploads are history, not live.
 MISSED_LIVE_S = 10 * 60
+# How long the live red X waits for a beacon's packet. APRS-IS delivers within
+# a few seconds, so this is much shorter than SETTLE_S, which the counts keep
+# for the rare late packet (a packet after this is matched all the same; the
+# map's X, which fades after 30 s, was just early).
+MISSED_LIVE_SETTLE_S = 30
 
 
 def newly_missed(c, seen: set[int], now: int | None = None) -> list[dict]:
-    """Settled, unheard position transmissions from the last MISSED_LIVE_S not
-    already in `seen` (ids announced before; updated here and pruned of rows
-    too old to come up again). Re-matches first, so a live upload that beat
+    """Unheard position transmissions at least MISSED_LIVE_SETTLE_S old, from
+    the last MISSED_LIVE_S, not already in `seen` (ids announced before;
+    updated here and pruned of rows too old to come up again). Re-matches first, so a live upload that beat
     APRS-IS isn't reported lost when its packet has since arrived."""
     now = now or int(time.time())
-    lo, hi = now - MISSED_LIVE_S, now - SETTLE_S
+    lo, hi = now - MISSED_LIVE_S, now - MISSED_LIVE_SETTLE_S
     q = ("SELECT id, device, ts, lat, lon FROM device_log WHERE kind='tx' AND is_pos=1 AND txid IS NULL "
          "AND repeat_of IS NULL AND lat IS NOT NULL AND ts BETWEEN ? AND ?")
     devices = {r["device"] for r in c.execute(q, (lo, hi)) if r["id"] not in seen}

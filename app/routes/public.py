@@ -240,6 +240,16 @@ LIVE_PER_IP, LIVE_TOTAL = 6, 300
 _live_by_ip: dict[str, int] = defaultdict(int)
 
 
+def sse_message(ev: dict) -> str:
+    """One live-feed event as an SSE message. Missed beacons are a named event,
+    so pages that don't know them ignore them. The same dict goes to every
+    open stream, so it must not be changed here: popping 'missed' made every
+    stream after the first draw a missed beacon as a received packet."""
+    name = "event: missed\n" if ev.get("missed") else ""
+    data = {k: v for k, v in ev.items() if k != "missed"}
+    return f"{name}data: {json.dumps(data)}\n\n"
+
+
 @router.get("/api/live")
 async def api_live(request: Request):
     ip = auth.client_ip(request)
@@ -269,9 +279,7 @@ async def api_live(request: Request):
                     ev = await asyncio.wait_for(q.get(), 20)
                     if ev is None:  # server stopping
                         break
-                    # Missed beacons are a named event, so pages that don't know them ignore them.
-                    name = "event: missed\n" if ev.pop("missed", False) else ""
-                    yield f"{name}data: {json.dumps(ev)}\n\n"
+                    yield sse_message(ev)
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
         finally:
