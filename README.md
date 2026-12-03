@@ -41,8 +41,9 @@ where the local igates and digipeaters can actually hear a mobile.
     beacons sent from it that reached APRS-IS, red (under 25%) through gray to blue (90%+).
     Red squares were driven but rarely heard; blank means nobody drove there. Exact where a
     tracker uploads its transmit log; for other trackers, lost beacons are estimated from gaps
-    between packets heard while moving (parked gaps are skipped) and placed along the line
-    between the two fixes. Squares with few beacons are drawn fainter. The igate/digi filter
+    between packets heard, using each tracker's beaconing (smart beaconing or a fixed rate)
+    worked out automatically from its own packets, and placed along the line between the two
+    fixes. Gaps while parked count only for trackers seen beaconing steadily while parked. Squares with few beacons are drawn fainter. The igate/digi filter
     applies: pick one station to see what it alone would cover. `GET /api/reliability`.
   - Shade squares by packet count. This mostly shows how much time was spent in a square, not
     signal quality; use the reliability view for that
@@ -63,8 +64,8 @@ where the local igates and digipeaters can actually hear a mobile.
   distance for igates/digis, and dated device notes (antenna swap, move) drawn on the chart. See
   [Comparisons](#comparisons).
 - **Device log uploads** (optional). An app connected to a tracker can upload what it sent and heard
-  with an API key from the account page, which makes mobile comparisons exact instead of
-  estimated. Nothing else depends on it. See [Device log uploads](#device-log-uploads).
+  with an API key from the account page, or the tracker's owner can upload its transmit log copied off
+  its SD card, which makes mobile comparisons exact instead of estimated. Nothing else depends on it. See [Device log uploads](#device-log-uploads).
 - **Accounts** (`/aprs-coverage/admin`, linked from the map as *Join / Log in*). Anyone who runs
   an igate, digi or tracker can sign up with their callsign and the devices they run. The account
   and its devices stay pending, off the map and out of the APRS-IS filter, until an admin approves
@@ -302,9 +303,14 @@ only make mobile results exact.
 - A logged beacon identical to a packet APRS-IS passed less than 30 s before it is not counted
   either way: APRS-IS drops such repeats as duplicates however well they were heard. A parked
   tracker beaconing faster than every 30 s repeats itself, so most of its beacons are left out.
-- *Estimated* otherwise: from gaps between packets heard, at a beacon interval you give or one
-  estimated from the lower quartile of gaps. A gap over 15 minutes counts as parked, not lost.
-  Rough with smart beaconing; a fixed rate makes it reliable.
+- *Estimated* otherwise: from gaps between packets heard. Nothing to set: each tracker's
+  beaconing is fitted from its own packets (`app/beacons.py`). Smart beaconing is modelled as
+  fast rate, slow rate and distance between beacons in between, plus the share of extra beacons
+  on turns (corner pegging); a fixed rate is the case where fast and slow rates are equal. A gap
+  longer than the model predicts at the speed driven lost the beacons in between. Gaps while
+  stopped count only for a tracker seen beaconing steadily while stopped, and then at most four
+  in a row (more is switched off, not lost). In simulated drives with 10–70% loss the estimate
+  lands within about 1–2 points of the true share on average.
 - **Only when side by side** counts only packets sent while the two were within a set distance of
   each other (positions interpolated across gaps up to 5 minutes). Run both trackers in one
   vehicle with the same fixed rate, offset by half the interval so they don't collide, and this
@@ -373,6 +379,34 @@ Content-Type: application/json
   line, whether each transmission was heard, and signal strength).
 
 Logs uploaded before APRS-IS delivers the packets are matched again every 5 minutes for 2 days.
+
+#### Transmit logs from a tracker's SD card
+
+A tracker that keeps its own transmit log on an SD card (LoRanger V2) doesn't need an app or a key:
+its owner (or an admin) uploads the file on the account page (*Account* tab, *Upload a tracker's
+transmit logs*, or *Upload log* next to a mobile on *My devices*). Pick files, or the card's `log`
+folder to send every session's `tx.csv` at once. Rows are stored and matched exactly like an app's
+`tx` entries, so re-uploading the same card is harmless.
+
+- Only transmit logs are taken. For coverage, what a tracker heard adds little; a receive log
+  (a file with `rssi`/`snr` columns, like the V2's `rx.csv`) is refused. Apps can still send `rx`
+  entries through the API above.
+- CSV, up to 8 MB and 100,000 rows per file. The first row names the columns; it needs a time column
+  (`utc`, `time`, `timestamp` or `ts`) and a packet column (`packet` or `raw`). With a `type` column,
+  only `tx` rows are kept. Lines starting with `#` are ignored.
+- Time: unix seconds or ISO 8601 (`2026-11-20T18:04:11Z`); a time without an offset is UTC. It must
+  be real clock time (from GPS), not time since boot. Rows with an empty time (written before GPS had
+  a fix) are skipped.
+- Packet: the TNC2 line exactly as transmitted, quoted or, as the last column, unquoted with commas.
+- Packets the tracker relayed for other stations are ignored. A file with none of the chosen
+  device's own transmissions is refused, naming whose they are.
+- The reply gives rows read, new, already stored, skipped, errors (with file line numbers), and how
+  many of the new position beacons reached APRS-IS. `POST /api/account/devicelog-file` with
+  `{"device", "name", "text"}` (logged-in session).
+
+The LoRanger V2 writes `/log/<session>/tx.csv` (`utc,millis,packet`) once per power-on, which works as
+it is. Its other channels have no packets and are refused. Accepted column names are in
+`devicelog.FILE_COLUMNS`.
 
 ### Configuration
 

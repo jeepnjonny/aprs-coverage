@@ -134,6 +134,23 @@ def test_rematch_when_packets_arrive_after_upload(client):
         assert c.execute("SELECT txid FROM device_log").fetchone()[0] is not None
 
 
+def test_newly_missed_announces_each_lost_beacon_once(client):
+    register(client)
+    key = key_for(client)
+    client.post("/api/devicelog", headers={"Authorization": f"Bearer {key}"}, json={
+        "device": "K7ABC-9", "entries": [{"type": "tx", "ts": T + i * 60, "packet": tx_line(i)} for i in range(3)]})
+    client.ingester.handle_line(is_line(0), now=T + 2)
+    client.ingester.handle_line(is_line(2), now=T + 122)  # arrived after the upload: re-matched first
+    seen: set[int] = set()
+    with db.session() as c:
+        assert devicelog.newly_missed(c, seen, now=T + 60) == []  # nothing settled yet
+        got = devicelog.newly_missed(c, seen, now=T + 300)
+        assert [(m["mobile"], m["ts"]) for m in got] == [("K7ABC-9", T + 60)]
+        assert round(got[0]["lat"], 2) == 43.61
+        assert devicelog.newly_missed(c, seen, now=T + 400) == []  # announced once
+        assert devicelog.newly_missed(c, seen, now=T + 3600) == [] and not seen  # too old: pruned
+
+
 # ── comparisons ──────────────────────────────────────────────────────────────
 def test_compare_mobiles_exact_vs_estimated(client):
     register(client)
@@ -159,17 +176,13 @@ def test_compare_mobiles_exact_vs_estimated(client):
     d = r.json()
     a, b = d["a"]["total"], d["b"]["total"]
     assert (a["method"], a["sent"], a["heard"]) == ("exact", 10, 7)
-    assert b["method"] == "estimated" and d["b"]["interval_s"] == 60
+    assert b["method"] == "estimated" and d["b"]["beacon"]["stop_s"] == 60  # parked, beaconing steadily
     assert (b["sent"], b["heard"]) == (19, 15)  # the last loss is after the last packet heard
     assert a["direct_pct"] == 1.0
     echo = d["a"]["rx"]["echoes"][0]
     assert echo["via"] == "SQB" and echo["n"] == 2 and echo["rssi"] == -96 and echo["echo_rate"] == 0.2
     assert d["a"]["rx"]["beacons"][0]["via"] == "SQB"
     assert 0 <= d["p_value"] <= 1
-    # a fixed interval can be given instead of estimated
-    d = client.get("/api/compare/mobiles", params={"a": "K7ABC-9", "b": "K7ABC-7", "start": T - 10,
-                                                   "end": T + 3600, "interval": 30}).json()
-    assert d["b"]["total"]["sent"] == 15 + 10 * 1 + 4 * 3  # gaps of 60 s count one missed, 120 s three
     assert client.get("/api/compare/mobiles", params={"a": "K7ABC-9", "b": "K7ABC-9"}).status_code == 422
 
 
@@ -340,7 +353,7 @@ def test_reliability_estimates_gaps_along_the_road(client):
             ing.handle_line(f"K7ABC-7>APLRT1,WIDE1-1,qAR,KG7KMV-13:{_pos(43.6, -116.5 + i * 0.0124)}b{i}", now=T + i * 60)
     d = client.get("/api/reliability", params={"start": T - 10, "end": T + 3600, "cell": 1000}).json()
     assert (d["sent"], d["heard"], d["exact"]) == (12, 8, 0)
-    assert d["mobiles"]["K7ABC-7"]["interval_s"] == 60
+    assert d["mobiles"]["K7ABC-7"]["beacon"]["kind"] == "fixed" and d["mobiles"]["K7ABC-7"]["beacon"]["fast_s"] == 60
     from app import grid
     dlat, dlon = grid.cell_deg(1000)
     lost = {(x, y) for x, y, h, n, *_ in d["cells"] if h == 0}
@@ -468,3 +481,147 @@ def test_change_node(client):
     assert (d["before"]["heard"], d["before"]["sent"]) == (20, 60)
     assert (d["after"]["heard"], d["after"]["sent"]) == (40, 60)
     assert [e["text"] for e in d["events"]] == ["new antenna"]
+
+
+# ── log files copied off a tracker's SD card ────────────────────────────────
+def iso(ts):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_parse_log_file():
+    from app.devicelog import UploadError, parse_log_file, parse_time
+    assert parse_time("1763251200") == parse_time("2025-11-16T00:00:00Z") == 1763251200
+    assert parse_time("2025-11-16 00:00:00") == parse_time("2025-11-15T17:00:00-07:00") == 1763251200
+    assert parse_time("yesterday") is None
+    text = ("﻿# LoRanger V2 log\n"
+            "UTC,Type,Packet\n"
+            f"{iso(T)},TX,K7ABC-9>APLRT1,WIDE1-1:{POS}a, b\n"             # unquoted commas kept
+            f'{T + 60},sent,"K7ABC-9>APLRT1,WIDE1-1:{POS}c"\n'
+            f'{T + 65},rx,"K7ABC-9>APLRT1,SQB*,WIDE1*:{POS}a, b"\n'        # not a transmission: skipped
+            f"{T + 70},DIGI,K7XYZ>APRS,K7ABC-9*:>hi\n"                     # skipped
+            "\n"
+            f"soon,tx,K7ABC-9>APLRT1:{POS}\n")
+    entries, errors, skipped, untimed = parse_log_file(text)
+    assert [(e["type"], e["ts"], e["line"]) for e in entries] == [("tx", T, 3), ("tx", T + 60, 4)]
+    assert entries[0]["packet"] == f"K7ABC-9>APLRT1,WIDE1-1:{POS}a, b"
+    assert skipped == 2 and untimed == 0 and errors == [{"line": 8, "error": "can't read the time 'soon'"}]
+    # no type column: every row is a transmission
+    entries, _, _, _ = parse_log_file(f"timestamp,raw\n{T},{tx_line(1)}\n")
+    assert entries[0]["type"] == "tx" and entries[0]["packet"] == tx_line(1)
+    for bad in ("", "# only a comment\n", f"{T},{tx_line(1)}\n", "when,what\n"):
+        try:
+            parse_log_file(bad)
+            raise AssertionError(bad)
+        except UploadError as e:
+            assert e.status == 422
+
+
+def test_log_file_upload(client):
+    register(client)
+    ing = client.ingester
+    assert ing.handle_line(is_line(1), now=T + 3) == "accept"   # beacon 1 heard, 2 lost
+    csv_text = "utc,type,packet\n" + "".join(f"{iso(T + i * 60)},tx,{tx_line(i + 1)}\n" for i in range(2))
+    body = {"device": "k7abc-9", "name": "TX0001.CSV", "text": csv_text}
+    assert client.post("/api/account/devicelog-file", json=body).status_code == 403   # no X-Requested-With
+    r = client.post("/api/account/devicelog-file", json=body, headers=H).json()
+    assert (r["rows"], r["accepted"], r["tx"], r["heard"], r["first"], r["last"]) == (2, 2, 2, 1, T, T + 60)
+    r = client.post("/api/account/devicelog-file", json=body, headers=H).json()
+    assert (r["accepted"], r["duplicates"], r["rejected"]) == (0, 2, 0)                # repeat is harmless
+    with db.session() as c:
+        assert [x[0] is not None for x in c.execute("SELECT txid FROM device_log ORDER BY ts")] == [True, False]
+    # the reliability view counts them as exact
+    rel = client.get("/api/reliability", params={"start": T - 600, "end": T + 600, "cell": 500}).json()
+    assert rel["exact"] == 2 and rel["sent"] == 2 and rel["heard"] == 1
+
+    # errors carry file line numbers; an entry upload() refuses counts as rejected
+    long = tx_line(9) + "x" * 600
+    bad = f"utc,packet\n{T},{tx_line(1, 'K7XXX-9')}\nnope,{tx_line(2)}\n{T + 9},{long}\n"
+    r = client.post("/api/account/devicelog-file", json={"device": "K7ABC-9", "text": bad}, headers=H).json()
+    assert (r["rejected"], r["ignored"]) == (2, 1) and [e["line"] for e in r["errors"]] == [3, 4]
+    assert "one TNC2 line" in r["errors"][1]["error"]
+
+    # big files go in batches of MAX_ENTRIES, in time order
+    rows = [f"{T + 3600 + i * 5},{tx_line(i, 'K7ABC-7')}" for i in range(devicelog.MAX_ENTRIES + 5)][::-1]
+    r = client.post("/api/account/devicelog-file", headers=H,
+                    json={"device": "K7ABC-7", "text": "ts,packet\n" + "\n".join(rows)}).json()
+    assert r["accepted"] == devicelog.MAX_ENTRIES + 5 and r["first"] == T + 3600
+
+    for dev, status in (("KG7KMV-13", 422), ("N0PE-9", 404), ("", 422)):
+        assert client.post("/api/account/devicelog-file", headers=H,
+                           json={"device": dev, "text": csv_text}).status_code == status
+    assert client.post("/api/account/devicelog-file", headers=H,
+                       json={"device": "K7ABC-9", "text": "x" * (devicelog.MAX_FILE_BYTES + 1)}).status_code == 413
+    assert client.get("/api/account/log-devices").json() == ["K7ABC-7", "K7ABC-9"]
+
+
+def test_log_file_owner_only(client):
+    register(client)
+    alice = other(client)
+    signup(alice, devices=[{"callsign": "K7ALC-*", "kind": "mobile"}])
+    assert alice.get("/api/account/log-devices").status_code == 403                    # pending
+    approve(client, "alice", "K7ALC-*")
+    assert alice.get("/api/account/log-devices").json() == ["K7ALC-*"]
+    text = f"utc,packet\n{T},{tx_line(1, 'K7ALC-9')}\n"
+    assert alice.post("/api/account/devicelog-file", headers=H,
+                      json={"device": "K7ABC-9", "text": text}).status_code == 404
+    r = alice.post("/api/account/devicelog-file", headers=H, json={"device": "K7ALC-9", "text": text})
+    assert r.status_code == 200 and r.json()["accepted"] == 1
+
+
+# The LoRanger V2's SD log, as its firmware docs give it (v2-sd-logging.md):
+# /log/<session>/tx.csv and rx.csv, packet RFC-4180 quoted, utc empty without a fix.
+V2_TX = ('utc,millis,packet\n'
+         '2026-11-22T15:04:37Z,60000,"KJ7NYE-4>APLRT1,WIDE1-1:=/8KS:1#-J>!!E/A=002532Loranger V2 Test Box Bat=8.03V"\n'
+         ',1000,"KJ7NYE-4>APLRT1,WIDE1-1:>status, ""quoted"""\n')
+V2_RX = 'utc,millis,rssi,snr,packet\n2026-11-22T15:05:12Z,95000,-98.0,8.5,"KJ7NYE-10>APRS:>Testing"\n'
+
+
+def test_parse_loranger_v2_files():
+    from app.devicelog import UploadError, parse_log_file
+    entries, errors, skipped, untimed = parse_log_file(V2_TX)
+    assert (errors, skipped, untimed) == ([], 0, 1)               # no GPS fix yet: skipped, not an error
+    assert entries == [{"type": "tx", "ts": 1795359877, "line": 2,
+                        "packet": "KJ7NYE-4>APLRT1,WIDE1-1:=/8KS:1#-J>!!E/A=002532Loranger V2 Test Box Bat=8.03V"}]
+    try:
+        parse_log_file(V2_RX)                                       # receive logs aren't taken
+        raise AssertionError("rx.csv accepted")
+    except UploadError as e:
+        assert e.status == 422 and "receive log" in str(e)
+    _, _, _, untimed = parse_log_file('utc,millis,packet\n,5,"K7ABC-9>APRS:>a ""b"" c"\n')
+    assert untimed == 1
+    entries, _, _, _ = parse_log_file('utc,millis,packet\n2026-11-22T15:04:37Z,5,"K7ABC-9>APRS:>a ""b"", c"\n')
+    assert entries[0]["packet"] == 'K7ABC-9>APRS:>a "b", c'
+    for chan in ("utc,millis,event,detail\n,1000,wake,timer\n",                     # power.csv
+                  "millis,utc,source,event,detail\n45120,2026-11-22T15:03:42Z,cli,x,y\n",  # events.csv
+                  "millis,utc,vbat,vbus,vsys,ibat_ma,tdie_c,state,term,ts,faults,activity\n",  # battery.csv
+                  "millis,utc,lat,lon,alt_m,speed_kph,course,sats,hdop,activity\n"):    # gps.csv
+        try:
+            parse_log_file(chan)
+            raise AssertionError(chan)
+        except UploadError as e:
+            assert e.status == 422 and "no packets" in str(e)
+
+
+def test_loranger_v2_session_upload(client):
+    register(client, {"callsign": "KJ7NYE-4", "kind": "mobile"})
+    ing = client.ingester
+    sent = [f"KJ7NYE-4>APLRT1,WIDE1-1:{POS}v2 {i}" for i in range(3)]
+    assert ing.handle_line(sent[0].replace("WIDE1-1:", "SQB*,WIDE1*,qAR,KG7KMV-13:"), now=T + 4) == "accept"
+    tx = "utc,millis,packet\n" + "".join(f'{iso(T + i * 60)},{i * 60000},"{p}"\n' for i, p in enumerate(sent))
+    tx += ',999,"KJ7NYE-4>APLRT1:>no fix yet"\n'
+    tx += f'{iso(T + 30)},30000,"K7XYZ-9>APRS,KJ7NYE-4*:>relayed for someone else"\n'   # it digipeated this
+    r = client.post("/api/account/devicelog-file", headers=H,
+                    json={"device": "KJ7NYE-4", "name": "20261122-150000/tx.csv", "text": tx}).json()
+    assert (r["rows"], r["accepted"], r["untimed"], r["ignored"], r["rejected"]) == (5, 3, 1, 1, 0)
+    assert (r["tx"], r["heard"]) == (3, 1)
+    r = client.post("/api/account/devicelog-file", headers=H,
+                    json={"device": "KJ7NYE-4", "name": "20261122-150000/rx.csv", "text": V2_RX})
+    assert r.status_code == 422 and "Upload the tracker's tx.csv" in r.json()["detail"]
+    # another tracker's card is refused, naming whose it is
+    r = client.post("/api/account/devicelog-file", headers=H, json={"device": "K7ABC-9", "text": tx})
+    assert r.status_code == 422 and "from KJ7NYE-4 (3), K7XYZ-9 (1)" in r.json()["detail"]
+    # a channel without packets
+    r = client.post("/api/account/devicelog-file", headers=H,
+                    json={"device": "KJ7NYE-4", "name": "power.csv", "text": "utc,millis,event,detail\n"})
+    assert r.status_code == 422 and "Upload a tracker's tx.csv" in r.json()["detail"]

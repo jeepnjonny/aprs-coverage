@@ -6,10 +6,13 @@ A mobile's own log says what it transmitted. Matching each logged transmission
 to a stored packet turns "how much got through" from an estimate into a count.
 Its log of what it heard adds digis repeating its packets, with signal strength.
 """
+import csv
 import hashlib
+import io
 import secrets
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 
 import aprslib
 
@@ -240,6 +243,143 @@ def upload(c, user: dict, device: str, entries: list[dict], now: int | None = No
     return res
 
 
+# ── log files copied off a tracker's SD card ────────────────────────────────
+# Uploaded on the account page by the device's owner (an admin for any device),
+# a file at a time. Only what the tracker sent is taken: each row becomes a tx
+# entry for upload(), so matching, reliability and comparisons treat it exactly
+# like an app's live upload. Receive logs are refused; for coverage they add
+# little beyond the transmit log, and most of their rows are other traffic.
+#
+# The LoRanger V2 writes one directory per power-on, /log/<session>/, with
+# tx.csv (utc,millis,packet): packet RFC-4180 quoted, utc ISO 8601 and empty
+# while GPS has no fix. Its rx.csv (with rssi,snr) and its other channels
+# (power, events, battery, gps, accel) are refused. The parser goes by column names, not positions, so other trackers'
+# logs with the usual names work too.
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_FILE_ROWS = 100_000
+FILE_COLUMNS = {
+    "time": ("utc", "time", "timestamp", "ts", "datetime", "date_time", "unix", "epoch", "gps_time"),
+    "type": ("type", "dir", "direction", "kind", "event"),
+    "packet": ("packet", "raw", "tnc2", "frame", "aprs", "line", "data"),
+}
+RX_COLUMNS = ("rssi", "snr")                 # a receive log: refused
+TX_TYPES = ("tx", "t", "sent", "send", "beacon")  # in a type column, the rows kept
+
+
+def parse_time(v: str) -> int | None:
+    """Unix seconds, or ISO 8601 / 'YYYY-MM-DD HH:MM:SS' (UTC unless it carries
+    an offset). None if it's neither."""
+    v = v.strip()
+    if not v:
+        return None
+    try:
+        return int(float(v))
+    except ValueError:
+        pass
+    try:
+        t = datetime.fromisoformat(v[:-1] + "+00:00" if v[-1:] in "Zz" else v)
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return int(t.timestamp())
+
+
+def parse_log_file(text: str) -> tuple[list[dict], list[dict], int, int]:
+    """(entries, errors, skipped, untimed) from a CSV transmit log. Each
+    entry carries the file `line` it came from. The first non-blank, non-'#'
+    row is the header and needs a time column and a packet column; a file with
+    signal-strength columns is a receive log and is refused. With a type
+    column, only transmissions are kept and other rows are skipped; so are rows
+    with no time (sent before GPS had a fix: they can't be placed). When the packet is the last
+    column, commas in an unquoted packet are kept. Raises UploadError if the
+    file can't be read at all."""
+    text = text.lstrip("\ufeff")
+    rows = csv.reader(io.StringIO(text, newline=""))
+    cols: dict[str, int] | None = None
+    entries, errors, skipped, untimed = [], [], 0, 0
+    for row in rows:
+        line = rows.line_num
+        if not row or not "".join(row).strip() or row[0].lstrip().startswith("#"):
+            continue
+        if cols is None:
+            names = [h.strip().lower().replace(" ", "_") for h in row]
+            cols = {}
+            for col, aliases in FILE_COLUMNS.items():
+                for i, n in enumerate(names):
+                    if n in aliases:
+                        cols[col] = i
+                        break
+            if "time" not in cols or "packet" not in cols:
+                raise UploadError(422, "This file has no packets. Upload a tracker's tx.csv (its first row must "
+                                       "name a time column, such as utc, and a packet column). Its "
+                                       "columns: " + ", ".join(row)[:200])
+            if any(n in RX_COLUMNS for n in names):
+                raise UploadError(422, "This is a receive log (rx.csv); only transmit logs are taken. "
+                                       "Upload the tracker's tx.csv.")
+            continue
+        if len(entries) >= MAX_FILE_ROWS:
+            raise UploadError(413, f"At most {MAX_FILE_ROWS:,} rows per file")
+        pi = cols["packet"]
+        if len(row) <= pi:
+            errors.append({"line": line, "error": "too few columns"})
+            continue
+        # An unquoted packet with commas in its path or comment spills into
+        # extra columns; when the packet is the last column, put it back together.
+        packet = ",".join(row[pi:]) if pi == max(cols.values()) else row[pi]
+        if "type" in cols and row[cols["type"]].strip().lower() not in TX_TYPES:
+            skipped += 1
+            continue
+        if not row[cols["time"]].strip():
+            untimed += 1
+            continue
+        ts = parse_time(row[cols["time"]])
+        if ts is None:
+            errors.append({"line": line, "error": f"can't read the time {row[cols['time']][:40]!r}"})
+            continue
+        entries.append({"type": "tx", "ts": ts, "packet": packet, "line": line})
+    if cols is None:
+        raise UploadError(422, "The file is empty")
+    return entries, errors, skipped, untimed
+
+
+def upload_file(c, user: dict, device: str, text: str, now: int | None = None) -> dict:
+    """Store a whole log file for one mobile, in batches of MAX_ENTRIES in
+    time order (each batch is matched as it goes in). Like upload(), safe to
+    repeat: rows already stored count as duplicates. Transmissions from other
+    stations (a tracker that also digipeats logs what it relayed) are ignored,
+    but a file with no transmissions of this device's at all is refused: it's
+    most likely another tracker's card."""
+    device = device.strip().upper()
+    if not device:
+        raise UploadError(422, "device is required")
+    if device_kind(c, user, device) != "mobile":
+        raise UploadError(422, f"{device} is an igate/digi; log files are for mobiles")
+    entries, errors, skipped, untimed = parse_log_file(text)
+    sender = device.split(":", 1)[0]
+    sources = Counter(e["packet"].partition(">")[0].strip().upper() for e in entries)
+    if sources and not sources[sender]:
+        top = ", ".join(f"{call} ({n})" for call, n in sources.most_common(3))
+        raise UploadError(422, f"None of the transmissions in this file are from {device}. They are from {top}. "
+                               "Pick the device whose card this is.")
+    relayed = sum(n for call, n in sources.items() if call != sender)
+    entries = [e for e in entries if e["packet"].partition(">")[0].strip().upper() == sender]
+    entries.sort(key=lambda e: e["ts"])
+    res = {"rows": len(entries) + relayed + len(errors) + skipped + untimed, "accepted": 0, "duplicates": 0, "ignored": relayed, "skipped": skipped, "untimed": untimed,
+           "rejected": len(errors), "tx": 0, "heard": 0, "first": None, "last": None}
+    for i in range(0, len(entries), MAX_ENTRIES):
+        batch = entries[i:i + MAX_ENTRIES]
+        r = upload(c, user, device, batch, now)
+        for k in ("accepted", "duplicates", "ignored", "tx", "heard"):
+            res[k] += r[k]
+        res["rejected"] += len(batch) - r["accepted"] - r["duplicates"] - r["ignored"]
+        errors += [{"line": batch[e["index"]]["line"], "error": e["error"]} for e in r["errors"]]
+    if entries:
+        res["first"], res["last"] = entries[0]["ts"], entries[-1]["ts"]
+    res["errors"] = sorted(errors, key=lambda e: e["line"])[:20]
+    return res
+
+
 # ── matching logged transmissions to stored packets ─────────────────────────
 def match(c, device: str, start: int, end: int) -> int:
     """Re-match a device's logged position transmissions in [start, end] to
@@ -332,6 +472,35 @@ def explain_unheard(c, device: str, ts: int, info: str, now: int | None = None) 
     when = f"the last one was stored {_ago(ts - last)} {'before' if last < ts else 'after'} it" if last \
         else "none has ever been stored"
     return f"not heard: no packet from {device} reached APRS-IS near this time ({when})"
+
+
+# Live "missed beacon" flashes: a logged position transmission that has had its
+# chance to be heard (SETTLE_S) and wasn't. Only ones sent this recently are
+# announced; older uploads are history, not live.
+MISSED_LIVE_S = 10 * 60
+
+
+def newly_missed(c, seen: set[int], now: int | None = None) -> list[dict]:
+    """Settled, unheard position transmissions from the last MISSED_LIVE_S not
+    already in `seen` (ids announced before; updated here and pruned of rows
+    too old to come up again). Re-matches first, so a live upload that beat
+    APRS-IS isn't reported lost when its packet has since arrived."""
+    now = now or int(time.time())
+    lo, hi = now - MISSED_LIVE_S, now - SETTLE_S
+    q = ("SELECT id, device, ts, lat, lon FROM device_log WHERE kind='tx' AND is_pos=1 AND txid IS NULL "
+         "AND repeat_of IS NULL AND lat IS NOT NULL AND ts BETWEEN ? AND ?")
+    devices = {r["device"] for r in c.execute(q, (lo, hi)) if r["id"] not in seen}
+    for d in devices:
+        match(c, d, lo - MATCH_AFTER_S - MATCH_BEFORE_S, now)
+    out = []
+    ids = set()
+    for r in c.execute(q, (lo, hi)):
+        ids.add(r["id"])
+        if r["id"] not in seen:
+            out.append({"mobile": r["device"], "ts": r["ts"], "lat": r["lat"], "lon": r["lon"]})
+    seen.intersection_update(ids)
+    seen.update(ids)
+    return out
 
 
 def rematch_recent(c, now: int | None = None) -> int:
