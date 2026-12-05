@@ -10,8 +10,9 @@
   const FAIL_RED = '#d1242f';
   // Reliability: share of beacons that reached APRS-IS. Diverging red (lost) to
   // blue (heard) with a gray middle; checked for colour-blind separation.
-  const REL_BINS = [[0.9, '#1a4fb5', '90–100%'], [0.75, '#4a93f0', '75–90%'], [0.5, '#8c8c8c', '50–75%'],
-                    [0.25, '#e8853a', '25–50%'], [0, '#c4212b', 'under 25%']];
+  // [min share, colour, label, short legend label]
+  const REL_BINS = [[0.9, '#1a4fb5', '90–100%', '90%+'], [0.75, '#4a93f0', '75–90%', '75–90'], [0.5, '#8c8c8c', '50–75%', '50–75'],
+                    [0.25, '#e8853a', '25–50%', '25–50'], [0, '#c4212b', 'under 25%', '<25%']];
   // Fewer beacons, less certain: drawn fainter. [min beacons, opacity factor, label]
   const REL_CONF = [[12, 1.0, '12+'], [5, 0.75, '5–11'], [2, 0.5, '2–4'], [1, 0.3, '1']];
   // [min lost beacons, outline opacity, outline width, legend label]
@@ -361,8 +362,8 @@
     const el = $('legend');
     if (isRel()) {
       if (!RELI || !RELI.cells.length) { el.hidden = true; return; }
-      let html = `<h3>Share of beacons heard</h3>` + REL_BINS.map(([, c, label]) =>
-        `<div class="row"><span class="swatch" style="background:${c}"></span>${label}</div>`).join('');
+      let html = `<h3>Share of beacons heard</h3><div class="scale">` + [...REL_BINS].reverse().map(([, c, , short]) =>
+        `<div><span style="background:${c}"></span>${short}</div>`).join('') + '</div>';
       if (S.shade) {
         html += `<h3>Beacons per square</h3><div class="scale">` + [...REL_CONF].reverse().map(([, f, label]) =>
           `<div><span style="background:var(--muted);opacity:${(S.opacity / 100) * f}"></span>${label}</div>`).join('') + '</div>';
@@ -703,15 +704,15 @@
     const msg = { 1: 'Location permission denied. Allow it in your browser settings.',
                   2: 'Location unavailable.', 3: 'Waiting for a location fix…' }[err.code] || err.message;
     setMeStatus(msg);
-    if (err.code === 1) { S.me = false; save(); syncMe(); }
+    if (err.code === 1) { S.me = S.follow = false; save(); syncMe(); }
   }
   function syncMe() {
     $('show-me').checked = S.me;
-    $('follow-me').disabled = !S.me;
+    $('follow-me').checked = S.follow;
     if (S.me && meWatch === null) {
       if (!('geolocation' in navigator) || !window.isSecureContext) {
         setMeStatus('Location needs a browser with geolocation over HTTPS.');
-        S.me = false; save(); $('show-me').checked = false; $('follow-me').disabled = true;
+        S.me = S.follow = false; save(); $('show-me').checked = $('follow-me').checked = false;
         return;
       }
       setMeStatus('Finding your location…');
@@ -768,8 +769,10 @@
     bind('show-stations', 'stations', { prop: 'checked', after: renderStations });
     bind('show-live', 'live', { prop: 'checked', after: () => { if (!S.live) liveLayer.clearLayers(); } });
     bind('show-missed', 'missed', { prop: 'checked', after: () => { if (!S.missed) missedLayer.clearLayers(); } });
-    bind('show-me', 'me', { prop: 'checked', after: syncMe });
-    bind('follow-me', 'follow', { prop: 'checked', after: syncMe });
+    // "Follow me" sits on the legend card: ticking it turns on my location too;
+    // turning my location off stops following.
+    bind('show-me', 'me', { prop: 'checked', after: () => { if (!S.me && S.follow) { S.follow = false; save(); } syncMe(); } });
+    bind('follow-me', 'follow', { prop: 'checked', after: () => { if (S.follow && !S.me) { S.me = true; save(); } syncMe(); } });
     syncMe();
     bind('basemap', 'basemap', { after: () => setBasemap(S.basemap) });
     bind('match', 'match');

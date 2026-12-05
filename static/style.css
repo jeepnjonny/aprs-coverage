@@ -130,7 +130,10 @@ table.stats tbody tr.clickable:hover { background: color-mix(in srgb, var(--acce
 }
 .legend h3 { font-size: 11px; margin: 0 0 4px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .legend .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
-.legend .scale { display: flex; gap: 4px; margin-bottom: 6px; }
+.legend .scale { display: flex; gap: 6px; margin-bottom: 6px; }
+.legend .scale:last-child { margin-bottom: 2px; }
+.legend .legend-follow { margin: 0; font-size: 13px; }
+#legend:not([hidden]) + .legend-follow { border-top: 1px solid var(--border); margin-top: 6px; padding-top: 6px; }
 .legend .scale div { text-align: center; color: var(--muted); font-size: 11px; }
 .legend .scale span { display: block; width: 24px; height: 16px; border-radius: 3px; margin: 0 auto 2px;
   outline: 1px solid color-mix(in srgb, var(--text) 25%, transparent); outline-offset: -1px; }
