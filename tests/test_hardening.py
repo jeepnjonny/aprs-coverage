@@ -228,3 +228,20 @@ def test_env_file_inline_comments_and_quotes(tmp_path, monkeypatch):
     config._load_dotenv(env)
     import os
     assert (os.environ["A_ONE"], os.environ["A_TWO"], os.environ["A_THREE"]) == ("K7ABC-CV", "has # hash", "plain")
+
+
+def test_live_stream_pings_as_an_event_the_page_can_see(client, monkeypatch):
+    # map.js reopens a stream that goes silent; SSE comments never reach the
+    # page's script, so the keepalive must be a named event.
+    import threading
+    from app.routes import public
+    monkeypatch.setattr(public, "LIVE_PING_S", 0.05)
+    timer = threading.Timer(0.3, lambda: setattr(public.ingester, "closing", True))
+    timer.start()
+    try:
+        r = client.get("/api/live")
+        assert "event: ping\ndata: \n\n" in r.text
+    finally:
+        timer.cancel()
+        public.ingester.closing = False
+        public._live_by_ip.clear()

@@ -237,6 +237,7 @@ def api_status():
 # Live streams hold a connection open for up to an hour, and the app runs as
 # one worker, so cap how many one address (and everyone together) may hold.
 LIVE_PER_IP, LIVE_TOTAL = 6, 300
+LIVE_PING_S = 15  # map.js reopens a stream that is silent for 40 s
 _live_by_ip: dict[str, int] = defaultdict(int)
 
 
@@ -276,12 +277,14 @@ async def api_live(request: Request):
                 if await request.is_disconnected():
                     break
                 try:
-                    ev = await asyncio.wait_for(q.get(), 20)
+                    ev = await asyncio.wait_for(q.get(), LIVE_PING_S)
                     if ev is None:  # server stopping
                         break
                     yield sse_message(ev)
                 except asyncio.TimeoutError:
-                    yield ": ping\n\n"
+                    # A named event, not a comment, so the page can see it and
+                    # reopen a stream that died without the browser noticing.
+                    yield "event: ping\ndata: \n\n"
         finally:
             ingester.unsubscribe(q)
             release()

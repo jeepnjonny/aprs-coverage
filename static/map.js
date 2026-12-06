@@ -613,38 +613,74 @@
 
   // ── live feed ─────────────────────────────────────────────────────────────
   let liveTimer = null, logTimer = null, lastLiveRefresh = 0, liveRetry = 5000, liveHidden = false;
-  const LIVE_REFRESH_MS = 15000;  // redraw at most this often while packets stream in
+  let liveStarted = false, es = null, lastEventAt = 0, retryTimer = null, statusPacketTs = 0, packetSinceStatus = false;
+  const LIVE_REFRESH_MS = 5000;  // redraw at most this often while packets stream in
+  // The server sends a ping every 15 s. A connection that dropped without the
+  // browser noticing (phone screen locked, Wi-Fi to cellular, laptop asleep)
+  // stays "open" but silent forever, so reopen it when pings stop coming.
+  const LIVE_STALE_MS = 40000;
   // Redraw soon after a packet, but at most every LIVE_REFRESH_MS, so a busy
   // feed can't keep postponing it and a quiet one doesn't redraw per packet.
   function scheduleLiveRefresh() {
     if (liveTimer) return;
     if (document.hidden) { liveHidden = true; return; }  // caught up on visibilitychange
-    const wait = Math.max(2500, lastLiveRefresh + LIVE_REFRESH_MS - Date.now());
+    const wait = Math.max(1500, lastLiveRefresh + LIVE_REFRESH_MS - Date.now());
     liveTimer = setTimeout(() => { liveTimer = null; lastLiveRefresh = Date.now(); refresh(); }, wait);
   }
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && liveHidden) { liveHidden = false; scheduleLiveRefresh(); }
-  });
+  // Back on the page: reopen the feed if it went quiet while we were away, and
+  // redraw now for anything that arrived meanwhile.
+  function resumeLive() {
+    if (document.hidden || !liveStarted) return;
+    if (!es || es.readyState === EventSource.CLOSED || Date.now() - lastEventAt > LIVE_STALE_MS) restartLive();
+    else if (liveHidden) { liveHidden = false; scheduleLiveRefresh(); }
+  }
+  document.addEventListener('visibilitychange', resumeLive);
+  window.addEventListener('pageshow', resumeLive);  // restored from the back/forward cache
+  window.addEventListener('online', () => { if (liveStarted) restartLive(); });
+  setInterval(() => {  // watchdog
+    if (!document.hidden && es && es.readyState !== EventSource.CLOSED && Date.now() - lastEventAt > LIVE_STALE_MS) restartLive();
+  }, 10000);
   function setLive(state, text) {
     $('live').className = 'live ' + state;
     $('live-text').textContent = text;
   }
-  function startLive() {
-    const es = new EventSource('api/live');
-    es.onopen = () => { liveRetry = 5000; checkStatus(); };
-    es.onerror = () => {
+  // Close any old stream and open a new one. Packets sent while it was down
+  // never reach us, so redraw once it is back (if the window ends now).
+  function restartLive() {
+    clearTimeout(retryTimer); retryTimer = null;
+    if (es) { es.close(); es = null; }
+    setLive('bad', 'reconnecting…');
+    startLive(true);
+  }
+  function startLive(catchUp = false) {
+    liveStarted = true;
+    const src = es = new EventSource('api/live');
+    lastEventAt = Date.now();  // give it LIVE_STALE_MS to open before the watchdog steps in
+    const heard = () => { if (src === es) lastEventAt = Date.now(); };
+    src.onopen = () => {
+      if (src !== es) return;
+      heard(); liveRetry = 5000; checkStatus();
+      if (catchUp && isRelative()) { liveHidden = false; scheduleLiveRefresh(); }
+      catchUp = true;  // the browser's own reconnects after a drop also miss packets
+    };
+    src.addEventListener('ping', heard);
+    src.onerror = () => {
+      if (src !== es) return;
       setLive('bad', 'reconnecting…');
       // The browser retries on its own after a dropped connection, but gives up
       // for good after an error response (e.g. a 502 while the server restarts).
-      if (es.readyState === EventSource.CLOSED) {
-        es.close();
-        setTimeout(startLive, liveRetry);
+      if (src.readyState === EventSource.CLOSED) {
+        src.close(); es = null;
+        retryTimer = setTimeout(() => { retryTimer = null; startLive(true); }, liveRetry);
         liveRetry = Math.min(liveRetry * 2, 60000);
       }
     };
-    es.addEventListener('missed', flashMissed);
-    es.onmessage = ev => {
+    src.addEventListener('missed', ev => { heard(); flashMissed(ev); });
+    src.onmessage = ev => {
+      if (src !== es) return;
+      heard();
       let p; try { p = JSON.parse(ev.data); } catch { return; }
+      packetSinceStatus = true;
       if (S.live) {
         const c = L.circleMarker([p.lat, p.lon], { renderer: liveRenderer, radius: 7, color: keyColor(p.heard_by || '(untraced)'), weight: 2, fillOpacity: 0.9, className: 'pulse' })
           .bindTooltip(`${esc(stationName(p.mobile))} via ${p.heard_by ? esc(stationName(p.heard_by)) : 'untraced hop'}${p.igate !== p.heard_by ? ' → ' + esc(stationName(p.igate)) : ''}`);
@@ -674,6 +710,12 @@
   async function checkStatus() {
     try {
       const st = await getJSON('api/status');
+      // The server stored a packet since the last check, yet none reached this
+      // page: the stream is stuck even though pings may still get through.
+      const stuck = es && es.readyState === EventSource.OPEN && statusPacketTs && st.last_packet_ts > statusPacketTs && !packetSinceStatus;
+      statusPacketTs = st.last_packet_ts || 0; packetSinceStatus = false;
+      if (stuck) { restartLive(); return; }
+      if (es && es.readyState !== EventSource.OPEN) return;  // keep showing "reconnecting…"
       if (st.connected) setLive('ok', 'live' + (st.last_packet_ts ? ' · last ' + ago(st.last_packet_ts) : ''));
       else setLive('bad', st.enabled ? 'APRS-IS offline' : 'feed disabled');
     } catch { setLive('bad', 'server unreachable'); }
@@ -861,7 +903,7 @@
     await refresh();
     renderStations();  // popups use stats
     startLive();
-    setInterval(checkStatus, 60000);
+    setInterval(() => { if (!document.hidden) checkStatus(); }, 30000);
     // Short windows that end now (15 minutes, 24 hours) also need old packets to
     // drop off when nothing new arrives, so redraw them every minute.
     setInterval(() => {
